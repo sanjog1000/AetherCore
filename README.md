@@ -88,4 +88,4 @@ The current Windows Release build passed **22/22** CTest entries. The preceding 
 
 Detailed benchmark evidence and historical validation records are preserved separately and are available on request.
 
-The project license decision is pending.
+Licensed under the [MIT License](LICENSE).
