@@ -1,0 +1,3 @@
+# Keep frozen hashes, mixed source line endings and patch context intact.
+* -text
+*.gz binary

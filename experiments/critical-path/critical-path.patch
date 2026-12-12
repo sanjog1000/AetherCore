@@ -1,0 +1,1099 @@
+--- a/include/aether/executor.hpp
++++ b/include/aether/executor.hpp
+@@ -42,9 +42,13 @@
+     // executing a run. Callables should not invoke executors recursively.
+     void run(const TaskGraph& graph);
+     void run(const TaskGraph& graph, RunTrace& trace);
++    // Critical-path runs require priorities prepared for this graph. Keep the
++    // priorities and graph alive throughout the synchronous call.
++    void run(const TaskGraph& graph, const PreparedPriorities& priorities);
++    void run(const TaskGraph& graph, const PreparedPriorities& priorities, RunTrace& trace);
+ 
+ private:
+-    void run_impl(const TaskGraph& graph, RunTrace* trace);
++    void run_impl(const TaskGraph& graph, RunTrace* trace, std::span<const std::uint64_t> ranks);
+     struct State;
+     std::unique_ptr<State> state_;
+ };
+--- a/include/aether/scheduling.hpp
++++ b/include/aether/scheduling.hpp
+@@ -13,7 +13,7 @@
+ 
+ namespace aether {
+ 
+-enum class SchedulingPolicy { fifo, locality, contention, contention_v2 };
++enum class SchedulingPolicy { fifo, locality, contention, contention_v2, critical_path };
+ enum class PlacementMode { unpinned, automatic, explicit_cpus };
+ 
+ struct ContentionOptions {
+@@ -39,7 +39,7 @@
+ };
+ 
+ enum class DispatchReason { fifo, no_hints, no_eligible_pin, no_recent_match, same_worker, shared_cache,
+-                            contention_fallback, contention_scored, contention_guard };
++                            contention_fallback, contention_scored, contention_guard, critical_path };
+ std::string_view policy_name(SchedulingPolicy policy) noexcept;
+ std::string_view dispatch_reason_name(DispatchReason reason) noexcept;
+ 
+@@ -80,6 +80,7 @@
+     std::int64_t start_ns = -1;
+     std::int64_t end_ns = -1;
+     std::int64_t decision_ns = -1;
++    std::uint64_t priority_rank = 0;
+ };
+ 
+ struct RunTrace {
+--- a/include/aether/task_graph.hpp
++++ b/include/aether/task_graph.hpp
+@@ -4,9 +4,11 @@
+ 
+ #include <atomic>
+ #include <cstddef>
++#include <cstdint>
+ #include <functional>
+ #include <memory>
+ #include <span>
++#include <utility>
+ #include <vector>
+ 
+ namespace aether {
+@@ -31,6 +33,22 @@
+     std::size_t index_ = 0;
+ };
+ 
++// Ranks indexed by task insertion ID. Preparation is explicit and reusable.
++class PreparedPriorities {
++public:
++    std::span<const std::uint64_t> ranks() const noexcept { return ranks_; }
++
++private:
++    friend class TaskGraph;
++    friend class Executor;
++
++    PreparedPriorities(std::shared_ptr<const void> identity, std::vector<std::uint64_t> ranks)
++        : identity_(std::move(identity)), ranks_(std::move(ranks)) {}
++
++    std::shared_ptr<const void> identity_;
++    std::vector<std::uint64_t> ranks_;
++};
++
+ // A validated, immutable graph definition. Keep it and any referenced captures
+ // alive through Executor::run. The same graph supports sequential reuse.
+ class TaskGraph {
+@@ -38,8 +56,15 @@
+     TaskGraph(const TaskGraph&) = delete;
+     TaskGraph& operator=(const TaskGraph&) = delete;
+ 
++    // Empty costs select unit ranks. Otherwise supply one positive estimate per task.
++    // Throws invalid_argument for invalid costs and overflow_error for an unrepresentable rank.
++    PreparedPriorities prepare_priorities(std::span<const std::uint64_t> costs = {}) const;
++
+     std::size_t size() const noexcept { return nodes_.size(); }
+     std::size_t edge_count() const noexcept { return edge_count_; }
++    std::span<const std::size_t> successors(std::size_t task_index) const {
++        return nodes_.at(task_index).dependents;
++    }
+     std::span<const RegionUse> regions(std::size_t task_index) const { return nodes_.at(task_index).regions; }
+ 
+ private:
+@@ -54,8 +79,9 @@
+         TaskCostHint cost;
+     };
+ 
+-    TaskGraph(std::vector<Node> nodes, std::size_t edge_count) noexcept;
++    TaskGraph(std::vector<Node> nodes, std::size_t edge_count, std::shared_ptr<const void> identity) noexcept;
+ 
++    const std::shared_ptr<const void> identity_;
+     const std::vector<Node> nodes_;
+     const std::size_t edge_count_;
+     mutable std::atomic_flag in_use_{};
+--- a/src/runtime/executor.cpp
++++ b/src/runtime/executor.cpp
+@@ -23,7 +23,7 @@
+ 
+     explicit State(ExecutorOptions requested)
+         : options(std::move(requested)), places(checked_count(options)),
+-          worker_work(options.policy != SchedulingPolicy::fifo ? options.workers : 0) {
++          worker_work(reserved_dispatch() ? options.workers : 0) {
+         const auto env = options.placement == PlacementMode::unpinned ? Environment{} : discover();
+         const auto cpus = detail::plan_cpus(options, env);
+         workers.reserve(options.workers);
+@@ -57,7 +57,7 @@
+ 
+     ~State() { stop_workers(); }
+ 
+-    void run(const TaskGraph& graph, RunTrace* trace) {
++    void run(const TaskGraph& graph, RunTrace* trace, std::span<const std::uint64_t> ranks) {
+         std::unique_lock lock(mutex);
+         if (active) {
+             throw std::logic_error("executor already has an active run");
+@@ -69,8 +69,11 @@
+             return;
+         }
+ 
++        if ((options.policy == SchedulingPolicy::critical_path) != !ranks.empty()) {
++            throw std::invalid_argument("critical-path runs require prepared priorities and other policies do not use them");
++        }
+         const bool reuse = has_pin && (!contention() || options.contention.region_reuse);
+-        Run run(graph, trace, options.workers, reserved_dispatch(), reuse,
++        Run run(graph, trace, ranks, options.workers, reserved_dispatch(), reuse,
+                 (has_compute_links || has_memory_links) && (options.contention.sharing || trace));
+         active = &run;
+         if (reserved_dispatch()) {
+@@ -102,9 +105,10 @@
+     };
+ 
+     struct Run {
+-        Run(const TaskGraph& definition, RunTrace* output, std::size_t workers, bool reserve, bool reuse,
+-            bool track_pressure)
+-            : graph(definition), trace(output), slots(reserve || trace ? workers : 0), free_workers(workers) {
++        Run(const TaskGraph& definition, RunTrace* output, std::span<const std::uint64_t> prepared,
++            std::size_t workers, bool reserve, bool reuse, bool track_pressure)
++            : graph(definition), trace(output), ranks(prepared), admission(ranks.size()),
++              slots(reserve || trace ? workers : 0), free_workers(workers) {
+             if (trace) {
+                 origin = Clock::now();
+                 trace->tasks.resize(graph.size());
+@@ -126,6 +130,9 @@
+                 if (trace) {
+                     trace->tasks[index].hint_count = node.regions.size();
+                     trace->tasks[index].task_cost = node.cost;
++                    if (!ranks.empty()) {
++                        trace->tasks[index].priority_rank = ranks[index];
++                    }
+                 }
+                 pending.push_back(node.predecessors);
+                 if (pending.back() == 0) {
+@@ -141,9 +148,32 @@
+             return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - origin).count();
+         }
+ 
++        auto lower_priority() const {
++            return [this](std::size_t left, std::size_t right) {
++                if (ranks[left] != ranks[right]) {
++                    return ranks[left] < ranks[right];
++                }
++                return admission[left] > admission[right];
++            };
++        }
++
++        std::size_t claim_ready() {
++            if (ranks.empty()) {
++                return ready[head++];
++            }
++            std::pop_heap(ready.begin(), ready.end(), lower_priority());
++            const auto index = ready.back();
++            ready.pop_back();
++            return index;
++        }
++
+         void make_ready(std::size_t index, std::size_t by_task = no_trace_index,
+                         std::size_t by_worker = no_trace_index) {
+             ready.push_back(index);
++            if (!ranks.empty()) {
++                admission[index] = next_admission++;
++                std::push_heap(ready.begin(), ready.end(), lower_priority());
++            }
+             if (trace) {
+                 auto& row = trace->tasks[index];
+                 row.ready_order = ++trace->made_ready;
+@@ -158,6 +188,10 @@
+         Clock::time_point origin{};
+         std::vector<std::size_t> pending;
+         std::vector<std::size_t> ready;
++        const std::span<const std::uint64_t> ranks;
++        // Each enqueue takes a distinct sequence under the mutex.
++        std::vector<std::size_t> admission;
++        std::size_t next_admission = 0;
+         std::vector<Slot> slots;
+         std::vector<unsigned char> bypasses;
+         std::optional<detail::History> history;
+@@ -176,7 +210,8 @@
+             throw std::invalid_argument("worker count must be in the range [1, 256]");
+         }
+         if (options.policy != SchedulingPolicy::fifo && options.policy != SchedulingPolicy::locality &&
+-            options.policy != SchedulingPolicy::contention && options.policy != SchedulingPolicy::contention_v2) {
++            options.policy != SchedulingPolicy::contention && options.policy != SchedulingPolicy::contention_v2 &&
++            options.policy != SchedulingPolicy::critical_path) {
+             throw std::invalid_argument("invalid scheduling policy");
+         }
+         if (options.placement != PlacementMode::unpinned && options.placement != PlacementMode::automatic &&
+@@ -189,7 +224,9 @@
+         return options.workers;
+     }
+ 
+-    bool reserved_dispatch() const noexcept { return options.policy != SchedulingPolicy::fifo; }
++    bool reserved_dispatch() const noexcept {
++        return options.policy == SchedulingPolicy::locality || contention();
++    }
+     bool contention() const noexcept {
+         return options.policy == SchedulingPolicy::contention || options.policy == SchedulingPolicy::contention_v2;
+     }
+@@ -446,9 +483,10 @@
+                 index = std::exchange(run.slots[worker].assigned, no_trace_index);
+             } else {
+                 const auto began = run.trace ? run.now() : 0;
+-                index = run.ready[run.head++];
++                index = run.claim_ready();
+                 if (run.trace) {
+-                    record_assignment(run, index, worker, 0, DispatchReason::fifo, 0, began);
++                    const auto reason = run.ranks.empty() ? DispatchReason::fifo : DispatchReason::critical_path;
++                    record_assignment(run, index, worker, 0, reason, 0, began);
+                     run.slots[worker].occupied = true;
+                 }
+             }
+@@ -570,14 +608,28 @@
+ }
+ 
+ void Executor::run(const TaskGraph& graph) {
+-    run_impl(graph, nullptr);
++    run_impl(graph, nullptr, {});
+ }
+ 
+ void Executor::run(const TaskGraph& graph, RunTrace& trace) {
+-    run_impl(graph, &trace);
+-}
+-
+-void Executor::run_impl(const TaskGraph& graph, RunTrace* trace) {
++    run_impl(graph, &trace, {});
++}
++
++void Executor::run(const TaskGraph& graph, const PreparedPriorities& priorities) {
++    if (priorities.identity_ != graph.identity_) {
++        throw std::invalid_argument("priorities were not prepared for this task graph");
++    }
++    run_impl(graph, nullptr, priorities.ranks());
++}
++
++void Executor::run(const TaskGraph& graph, const PreparedPriorities& priorities, RunTrace& trace) {
++    if (priorities.identity_ != graph.identity_) {
++        throw std::invalid_argument("priorities were not prepared for this task graph");
++    }
++    run_impl(graph, &trace, priorities.ranks());
++}
++
++void Executor::run_impl(const TaskGraph& graph, RunTrace* trace, std::span<const std::uint64_t> ranks) {
+     if (graph.in_use_.test_and_set(std::memory_order_acquire)) {
+         throw std::logic_error("task graph already has an active run");
+     }
+@@ -585,7 +637,7 @@
+         std::atomic_flag& in_use;
+         ~ReleaseGraph() { in_use.clear(std::memory_order_release); }
+     } release{graph.in_use_};
+-    state_->run(graph, trace);
+-}
+-
+-}
++    state_->run(graph, trace, ranks);
++}
++
++}
+--- a/src/runtime/scheduling.cpp
++++ b/src/runtime/scheduling.cpp
+@@ -20,7 +20,8 @@
+         case SchedulingPolicy::fifo: return "fifo";
+         case SchedulingPolicy::locality: return "locality";
+         case SchedulingPolicy::contention: return "contention";
+-        case SchedulingPolicy::contention_v2: return "contention-v2";
++        case SchedulingPolicy::critical_path: return "critical-path";
++    case SchedulingPolicy::contention_v2: return "contention-v2";
+     }
+     return "unknown";
+ }
+@@ -35,7 +36,8 @@
+         case DispatchReason::shared_cache: return "shared_cache";
+         case DispatchReason::contention_fallback: return "contention_fallback";
+         case DispatchReason::contention_scored: return "contention_scored";
+-        case DispatchReason::contention_guard: return "contention_guard";
++        case DispatchReason::critical_path: return "critical-path";
++    case DispatchReason::contention_guard: return "contention_guard";
+     }
+     return "unknown";
+ }
+--- a/src/runtime/task_graph.cpp
++++ b/src/runtime/task_graph.cpp
+@@ -7,8 +7,47 @@
+ 
+ namespace aether {
+ 
+-TaskGraph::TaskGraph(std::vector<Node> nodes, std::size_t edge_count) noexcept
+-    : nodes_(std::move(nodes)), edge_count_(edge_count) {}
++TaskGraph::TaskGraph(std::vector<Node> nodes, std::size_t edge_count, std::shared_ptr<const void> identity) noexcept
++    : identity_(std::move(identity)), nodes_(std::move(nodes)), edge_count_(edge_count) {}
++
++PreparedPriorities TaskGraph::prepare_priorities(std::span<const std::uint64_t> costs) const {
++    if (!costs.empty() && (costs.size() != size() || std::ranges::find(costs, 0) != costs.end())) {
++        throw std::invalid_argument("critical-path costs must contain one positive estimate per task");
++    }
++
++    std::vector<std::size_t> pending;
++    std::vector<std::size_t> order;
++    pending.reserve(size());
++    order.reserve(size());
++    for (std::size_t index = 0; index < size(); ++index) {
++        pending.push_back(nodes_[index].predecessors);
++        if (pending.back() == 0) {
++            order.push_back(index);
++        }
++    }
++    for (std::size_t head = 0; head < order.size(); ++head) {
++        for (const auto successor : nodes_[order[head]].dependents) {
++            if (--pending[successor] == 0) {
++                order.push_back(successor);
++            }
++        }
++    }
++
++    std::vector<std::uint64_t> ranks(size());
++    for (auto it = order.rbegin(); it != order.rend(); ++it) {
++        const auto index = *it;
++        std::uint64_t downstream = 0;
++        for (const auto successor : nodes_[index].dependents) {
++            downstream = std::max(downstream, ranks[successor]);
++        }
++        const auto cost = costs.empty() ? 1 : costs[index];
++        if (cost > std::numeric_limits<std::uint64_t>::max() - downstream) {
++            throw std::overflow_error("critical-path rank exceeds uint64_t");
++        }
++        ranks[index] = cost + downstream;
++    }
++    return PreparedPriorities(identity_, std::move(ranks));
++}
+ 
+ void TaskGraphBuilder::require_open() const {
+     if (!identity_) {
+@@ -17,6 +56,7 @@
+ }
+ 
+ std::size_t TaskGraphBuilder::checked_index(const TaskId& id) const {
++    require_open();
+     if (id.owner_.lock() != identity_ || id.index_ >= nodes_.size()) {
+         throw std::invalid_argument("task handle does not belong to this graph builder");
+     }
+@@ -116,8 +156,7 @@
+ 
+ TaskGraph TaskGraphBuilder::build() && {
+     validate();
+-    identity_.reset();
+-    return TaskGraph(std::move(nodes_), edge_count_);
++    return TaskGraph(std::move(nodes_), edge_count_, std::move(identity_));
+ }
+ 
+ }
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -54,3 +54,8 @@
+ add_test(NAME image-pipeline-example COMMAND aether-locality-bench --round4 --shape image
+     --workers 4 --placement none --image-side 67 --band-rows 8 --pairs 2)
+ set_tests_properties(image-pipeline-example PROPERTIES TIMEOUT 20)
++
++foreach(case critical-order critical-rank critical-concurrency)
++    add_test(NAME runtime-${case} COMMAND aether-runtime-tests ${case})
++    set_tests_properties(runtime-${case} PROPERTIES TIMEOUT 20)
++endforeach()
+--- a/tests/runtime_tests.cpp
++++ b/tests/runtime_tests.cpp
+@@ -1,5 +1,6 @@
+ #include "aether/executor.hpp"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <barrier>
+@@ -8,6 +9,7 @@
+ #include <future>
+ #include <iostream>
+ #include <latch>
++#include <random>
+ #include <stdexcept>
+ #include <string_view>
+ #include <utility>
+@@ -191,9 +193,14 @@
+     check(attempts == 2 && independent == 1 && downstream == 1, "pool or graph could not be reused after failure");
+ }
+ 
+-bool reports_busy(Executor& executor, const aether::TaskGraph& graph) {
++bool reports_busy(Executor& executor, const aether::TaskGraph& graph,
++                  const aether::PreparedPriorities* priorities = nullptr) {
+     try {
+-        executor.run(graph);
++        if (priorities) {
++            executor.run(graph, *priorities);
++        } else {
++            executor.run(graph);
++        }
+     } catch (const std::logic_error&) {
+         return true;
+     } catch (...) {
+@@ -202,7 +209,7 @@
+     return false;
+ }
+ 
+-void concurrent_failure_and_shutdown() {
++void concurrent_failure_and_shutdown(aether::SchedulingPolicy policy = aether::SchedulingPolicy::fifo) {
+     using namespace std::chrono_literals;
+     std::latch both_started(2);
+     std::latch finish_running(1);
+@@ -224,11 +231,17 @@
+     TaskGraphBuilder empty_builder;
+     const auto empty = std::move(empty_builder).build();
+ 
+-    Executor executor(2);
+-    Executor other(1);
++    Executor executor({2, policy, aether::PlacementMode::unpinned, {}});
++    Executor other({1, policy, aether::PlacementMode::unpinned, {}});
++    const auto ranks = graph.prepare_priorities();
++    const auto* priorities = policy == aether::SchedulingPolicy::critical_path ? &ranks : nullptr;
+     auto caller = std::async(std::launch::async, [&] {
+         try {
+-            executor.run(graph);
++            if (priorities) {
++                executor.run(graph, *priorities);
++            } else {
++                executor.run(graph);
++            }
+         } catch (const TaskExecutionError& error) {
+             check(error.task_index() == failing.index(), "wrong first exception");
+             try {
+@@ -242,7 +255,7 @@
+ 
+     both_started.wait();
+     const bool busy_executor = reports_busy(executor, empty);
+-    const bool busy_graph = reports_busy(other, graph);
++    const bool busy_graph = reports_busy(other, graph, priorities);
+     const auto blocked = caller.wait_for(25ms);
+     finish_running.count_down();
+     check(caller.get() == 17, "failed to preserve non-standard cause");
+@@ -258,7 +271,7 @@
+     }
+ }
+ 
+-void simultaneous_completions() {
++void simultaneous_completions(bool critical_only = false) {
+     using aether::SchedulingPolicy;
+     constexpr std::size_t width = 4;
+     constexpr std::size_t rounds = 16;
+@@ -294,7 +307,11 @@
+     const auto graph = std::move(builder).build();
+ 
+     for (const auto policy : {SchedulingPolicy::fifo, SchedulingPolicy::locality,
+-                              SchedulingPolicy::contention, SchedulingPolicy::contention_v2}) {
++                              SchedulingPolicy::contention, SchedulingPolicy::contention_v2, SchedulingPolicy::critical_path}) {
++        if (critical_only != (policy == SchedulingPolicy::critical_path)) {
++            continue;
++        }
++        const auto ranks = graph.prepare_priorities();
+         Executor executor({width, policy, aether::PlacementMode::unpinned, {}});
+         aether::RunTrace trace;
+         for (std::size_t trial = 0; trial < rounds; ++trial) {
+@@ -306,7 +323,11 @@
+             joins.store(0, std::memory_order_relaxed);
+             bool caught = false;
+             try {
+-                executor.run(graph, trace);
++                if (critical_only) {
++                    executor.run(graph, ranks, trace);
++                } else {
++                    executor.run(graph, trace);
++                }
+             } catch (const TaskExecutionError& error) {
+                 caught = true;
+                 check(fail && error.task_index() < 2, "wrong failing branch");
+@@ -335,6 +356,123 @@
+         }
+         std::cout << aether::policy_name(policy) << ' ' << rounds
+                   << " synchronized failure and success runs passed\n";
++    }
++}
++
++void critical_path_order() {
++    using aether::SchedulingPolicy;
++    Executor executor({1, SchedulingPolicy::critical_path, aether::PlacementMode::unpinned, {}});
++    TaskGraphBuilder empty_builder;
++    const auto empty = std::move(empty_builder).build();
++    const auto empty_ranks = empty.prepare_priorities();
++    aether::RunTrace trace;
++    executor.run(empty, empty_ranks, trace);
++    check(trace.submitted == 0 && empty_ranks.ranks().empty(), "empty priority graph failed");
++
++    TaskGraphBuilder builder;
++    std::vector<std::size_t> visits;
++    std::array<aether::TaskId, 7> ids;
++    for (std::size_t i = 0; i < ids.size(); ++i) {
++        ids[i] = builder.add_task([&, i] { visits.push_back(i); });
++    }
++    builder.add_dependency(ids[1], ids[4]);
++    builder.add_dependency(ids[1], ids[3]);
++    builder.add_dependency(ids[3], ids[5]);
++    builder.add_dependency(ids[4], ids[5]);
++    builder.add_dependency(ids[2], ids[6]);
++    const auto graph = std::move(builder).build();
++
++    const std::array<std::uint64_t, 7> estimates{1, 1, 4, 3, 3, 1, 2};
++    const std::array<std::uint64_t, 7> expected{1, 5, 6, 4, 4, 1, 2};
++    const auto weighted = graph.prepare_priorities(estimates);
++    check(std::ranges::equal(weighted.ranks(), expected), "weighted longest-path ranks differ");
++    // Summing unique descendants gives root 1 rank 8, which would beat root 2.
++    executor.run(graph, weighted, trace);
++    check(visits == std::vector<std::size_t>{2, 1, 4, 3, 6, 0, 5}, "weighted ready order differs");
++    check(trace.tasks[4].ready_order < trace.tasks[3].ready_order &&
++          trace.tasks[4].dispatch_order < trace.tasks[3].dispatch_order, "equal rank did not use admission order");
++    check(trace.tasks[4].priority_rank == 4 && trace.tasks[4].reason == aether::DispatchReason::critical_path,
++          "trace lost priority information");
++    check(trace.tasks[3].dispatch_order < trace.tasks[0].dispatch_order &&
++          trace.tasks[3].ready_order > trace.tasks[0].ready_order, "new high rank did not outrank older work");
++    check(trace.completed == ids.size() && trace.failed == 0, "critical graph did not execute exactly once");
++    visits.clear();
++    const auto unit = graph.prepare_priorities();
++    executor.run(graph, unit);
++    check(visits == std::vector<std::size_t>{1, 2, 4, 3, 0, 6, 5}, "unit ready order differs");
++
++    rejects<std::invalid_argument>([&]{ executor.run(graph); }, "accepted missing priorities");
++    rejects<std::invalid_argument>([&]{ executor.run(graph, empty_ranks); }, "accepted foreign priorities");
++    Executor fifo(1);
++    rejects<std::invalid_argument>([&]{ fifo.run(graph, weighted); }, "FIFO accepted priorities");
++}
++
++void critical_rank_boundaries() {
++    using aether::SchedulingPolicy;
++    Executor executor({1, SchedulingPolicy::critical_path, aether::PlacementMode::unpinned, {}});
++    TaskGraphBuilder single_builder;
++    int visits = 0;
++    single_builder.add_task([&] { ++visits; });
++    const auto single = std::move(single_builder).build();
++    const auto max = std::numeric_limits<std::uint64_t>::max();
++    const auto rank = single.prepare_priorities(std::array{max});
++    check(rank.ranks()[0] == max, "maximum representable rank failed");
++    executor.run(single, rank);
++    executor.run(single, rank);
++    check(visits == 2, "single graph reuse failed");
++    rejects<std::invalid_argument>([&]{ single.prepare_priorities(std::array<std::uint64_t, 1>{0}); },
++                                   "accepted zero cost");
++    rejects<std::invalid_argument>([&]{ single.prepare_priorities(std::array{max, max}); }, "accepted extra cost");
++
++    TaskGraphBuilder builder;
++    constexpr std::uint64_t count = 100000;
++    auto next = builder.add_task([] {});
++    for (std::uint64_t i = 1; i < count; ++i) {
++        const auto previous = builder.add_task([] {});
++        builder.add_dependency(previous, next);
++        next = previous;
++    }
++    const auto chain = std::move(builder).build();
++    const auto units = chain.prepare_priorities();
++    check(units.ranks().front() == 1 && units.ranks().back() == count, "long iterative rank calculation failed");
++    auto costs = std::vector<std::uint64_t>(count, 1);
++    costs.front() = max;
++    rejects<std::overflow_error>([&]{ chain.prepare_priorities(costs); }, "accepted overflowing rank");
++
++    // Enumerate all paths for small seeded DAGs created in reverse insertion order.
++    std::mt19937 random(324);
++    for (int trial = 0; trial < 48; ++trial) {
++        constexpr std::size_t n = 9;
++        std::array<std::vector<std::size_t>, n> edges;
++        std::array<std::uint64_t, n> weights;
++        std::array<aether::TaskId, n> ids;
++        TaskGraphBuilder small;
++        for (std::size_t i = 0; i < n; ++i) {
++            weights[i] = 1 + random() % 9;
++            ids[i] = small.add_task([] {});
++            for (std::size_t child = 0; child < i; ++child) {
++                if (random() % 3 == 0) {
++                    small.add_dependency(ids[i], ids[child]);
++                    edges[i].push_back(child);
++                }
++            }
++        }
++        const auto graph = std::move(small).build();
++        const auto priorities = graph.prepare_priorities(weights);
++        for (std::size_t v = 0; v < n; ++v) {
++            std::uint64_t longest = 0;
++            std::vector<std::pair<std::size_t, std::uint64_t>> paths{{v, weights[v]}};
++            while (!paths.empty()) {
++                const auto [end, total] = paths.back();
++                paths.pop_back();
++                longest = std::max(longest, total);
++                for (auto child : edges[end]) {
++                    paths.emplace_back(child, total + weights[child]);
++                }
++            }
++            check(priorities.ranks()[v] == longest, "seeded DAG rank differed from path enumeration");
++        }
++        executor.run(graph, priorities);
+     }
+ }
+ 
+@@ -352,10 +490,17 @@
+         } else if (test == "failure") {
+             failure_and_reuse();
+             concurrent_failure_and_shutdown();
++        } else if (test == "critical-order") {
++            critical_path_order();
++        } else if (test == "critical-rank") {
++            critical_rank_boundaries();
++        } else if (test == "critical-concurrency") {
++            simultaneous_completions(true);
++            concurrent_failure_and_shutdown(aether::SchedulingPolicy::critical_path);
+         } else if (test == "simultaneous") {
+             simultaneous_completions();
+         } else {
+-            throw std::invalid_argument("expected graph, fifo, parallel, failure or simultaneous");
++            throw std::invalid_argument("expected a registered runtime test case");
+         }
+         return 0;
+     } catch (const TaskExecutionError& error) {
+--- a/tools/locality_bench.cpp
++++ b/tools/locality_bench.cpp
+@@ -15,6 +15,7 @@
+ #include <limits>
+ #include <locale>
+ #include <map>
++#include <random>
+ #include <sstream>
+ #include <stdexcept>
+ #include <string_view>
+@@ -826,6 +827,8 @@
+     });
+ }
+ 
++#include "critical_path_bench.inc"
++
+ }
+ 
+ int main(int argc, char** argv) {
+@@ -835,6 +838,10 @@
+         return 0;
+     }
+     try {
++        if (argc > 1 && std::string_view(argv[1]) == "--round6") {
++            round6::evaluate(round6::read_case(argc, argv));
++            return 0;
++        }
+         const auto c = parse(argc, argv);
+         const auto started = utc_now();
+         const auto env = discover();
+--- /dev/null
++++ b/tools/critical_path_bench.inc
+@@ -0,0 +1,422 @@
++// Round 6 mode for aether-locality-bench. Reuses the Round 4 task recipe for
++// the two adverse cases and the existing verified ImagePipeline.
++namespace round6 {
++
++using Tick = std::int64_t;
++
++Tick elapsed(Clock::time_point start) {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++}
++
++void mix(std::uint64_t& hash, std::uint64_t value) {
++    hash = (hash ^ value) * 0x100000001b3ULL;
++}
++
++struct Case {
++    std::string_view mode, shape;
++    std::size_t count, width, work, bytes, blocks;
++    std::uint64_t seed;
++    std::vector<int> cpus;
++    fs::path output, costs;
++};
++
++Case read_case(int argc, char** argv) {
++    if (argc != 13) {
++        throw std::invalid_argument("usage: --round6 calibrate|score|diagnostic SHAPE COUNT WIDTH WORK BYTES SEED CPUS OUT COSTS BLOCKS");
++    }
++    Case c{argv[2], argv[3], number(argv[4], "count", 1, 16384), number(argv[5], "width", 1, 64),
++           number(argv[6], "work", 1, 1048576), number(argv[7], "bytes", 4, 16777216),
++           number(argv[12], "blocks", 1, 120), number(argv[8], "seed", 0, 1000000000),
++           {}, argv[10], argv[11]};
++    std::istringstream cpus(argv[9]);
++    for (std::string token; std::getline(cpus, token, ',');) {
++        c.cpus.push_back(static_cast<int>(number(token, "cpu", 0, 4095)));
++    }
++    if (c.cpus.empty() || c.cpus.size() > 64 ||
++        (c.mode != "calibrate" && c.mode != "score" && c.mode != "diagnostic") || fs::exists(c.output)) {
++        throw std::invalid_argument("invalid Round 6 mode, CPU plan or existing output path");
++    }
++    return c;
++}
++
++std::ofstream output(const fs::path& path) {
++    std::ofstream out(path, std::ios::binary);
++    out.exceptions(std::ios::failbit | std::ios::badbit);
++    return out;
++}
++
++struct Synthetic {
++    std::vector<Task> tasks;
++    std::vector<std::vector<Node>> regions;
++    std::vector<std::uint64_t> values, reference;
++    std::uint64_t inputs = 0xcbf29ce484222325ULL;
++    std::uint64_t seed;
++    std::size_t gate_root = no_trace_index, gate_end = no_trace_index;
++
++    explicit Synthetic(const Case& c) : seed(c.seed) {
++        const bool legacy = c.shape == "adverse" || c.shape == "adverse-wide";
++        if (legacy) {
++            Config config{};
++            config.steps = c.count;
++            config.regions = c.width;
++            config.loads = c.work;
++            tasks = make_tasks(c.shape, config);
++            for (std::size_t i = 0; i < 2; ++i) {
++                regions.push_back(make_chain(c.bytes / sizeof(Node), c.seed + i));
++                for (auto value : regions.back()) {
++                    mix(inputs, value);
++                }
++            }
++        } else if (c.shape == "chain" || c.shape == "wide") {
++            for (std::size_t i = 0; i < c.count; ++i) {
++                std::vector<std::size_t> parents;
++                if (c.shape == "chain" && i != 0) {
++                    parents.push_back(i - 1);
++                }
++                tasks.push_back({no_trace_index, c.work, std::move(parents)});
++            }
++        } else if (c.shape == "balanced") {
++            for (std::size_t stage = 0; stage < c.count; ++stage) {
++                const auto first = tasks.size();
++                std::vector<std::size_t> dependencies;
++                for (std::size_t branch = 0; branch < c.width; ++branch) {
++                    const auto parents = stage == 0 ? std::vector<std::size_t>{} : std::vector{first - 1};
++                    dependencies.push_back(tasks.size());
++                    tasks.push_back({no_trace_index, c.work, parents});
++                }
++                tasks.push_back({no_trace_index, c.work, std::move(dependencies)});
++            }
++        } else if (c.shape == "gating" || c.shape == "uneven") {
++            for (std::size_t i = 0; i < c.count * c.width; ++i) {
++                tasks.push_back({no_trace_index, c.work, {}});
++            }
++            gate_root = tasks.size();
++            for (std::size_t step = 0; step < c.count; ++step) {
++                const auto parents = step ? std::vector{tasks.size() - 1} : std::vector<std::size_t>{};
++                const auto work = c.shape == "gating" ? c.work : c.work * (step % 4 == 0 ? 32 : 2);
++                tasks.push_back({no_trace_index, work, parents});
++            }
++            gate_end = tasks.size() - 1;
++        } else if (c.shape == "irregular") {
++            std::mt19937_64 random(c.seed);
++            for (std::size_t i = 0; i < c.count; ++i) {
++                const auto work = c.work * (1 + random() % 17);
++                std::vector<std::size_t> parents;
++                if (i >= c.width && i % 7 != 0) {
++                    const auto parent = i - 1 - random() % std::min(i, c.width * 3);
++                    const auto other = random() % i;
++                    parents.push_back(parent);
++                    if (other != parent && i % 3 == 0) {
++                        parents.push_back(other);
++                    }
++                }
++                tasks.push_back({no_trace_index, work, std::move(parents)});
++            }
++        } else {
++            throw std::invalid_argument("unknown Round 6 graph");
++        }
++        values.resize(tasks.size());
++        reference.resize(tasks.size());
++        std::map<std::pair<std::size_t, std::size_t>, Node> walks;
++        const auto rotate = [](std::uint64_t word, unsigned shift) {
++            return (word << shift) | (word >> (64 - shift));
++        };
++        mix(inputs, seed);
++        for (std::size_t i = 0; i < tasks.size(); ++i) {
++            const auto& task = tasks[i];
++            mix(inputs, task.loads);
++            mix(inputs, task.region == no_trace_index ? UINT64_MAX : task.region);
++            auto word = seed + i;
++            for (const auto parent : task.parents) {
++                word = rotate(word, 13) ^ reference.at(parent);
++            }
++            if (task.region == no_trace_index) {
++                for (std::size_t j = 0; j < task.loads; ++j) {
++                    word = rotate(word ^ 0xd1b54a32d192ed03ULL, 17) * 0x94d049bb133111ebULL;
++                }
++            } else {
++                auto [it, fresh] = walks.try_emplace({task.region, task.loads});
++                if (fresh) {
++                    const auto& links = regions.at(task.region);
++                    it->second = static_cast<Node>((seed + task.region) % links.size());
++                    for (std::size_t j = 0; j < task.loads; ++j) {
++                        it->second = links.at(it->second);
++                    }
++                }
++                word ^= it->second;
++            }
++            reference[i] = word;
++        }
++    }
++
++    void execute(std::size_t index) {
++        const auto& task = tasks[index];
++        auto word = seed + index;
++        for (const auto parent : task.parents) {
++            word = std::rotl(word, 13) ^ values[parent];
++        }
++        if (task.region == no_trace_index) {
++            for (std::size_t j = 0; j < task.loads; ++j) {
++                word = std::rotl(word ^ 0xd1b54a32d192ed03ULL, 17) * 0x94d049bb133111ebULL;
++            }
++        } else {
++            const auto& links = regions[task.region];
++            auto cursor = static_cast<Node>((seed + task.region) % links.size());
++            for (std::size_t j = 0; j < task.loads; ++j) {
++                cursor = links[cursor];
++            }
++            word ^= cursor;
++        }
++        values[index] = word;
++    }
++
++    TaskGraph graph() {
++        TaskGraphBuilder builder;
++        std::vector<TaskId> ids;
++        for (std::size_t i = 0; i < tasks.size(); ++i) {
++            const auto id = builder.add_task([this, i] { execute(i); });
++            ids.push_back(id);
++            if (tasks[i].region != no_trace_index) {
++                builder.declare_region(id, {tasks[i].region + 1, RegionAccess::read});
++            }
++            for (auto parent : tasks[i].parents) {
++                builder.add_dependency(ids[parent], id);
++            }
++        }
++        return std::move(builder).build();
++    }
++};
++
++std::uint64_t graph_digest(const TaskGraph& graph) {
++    std::uint64_t hash = 0xcbf29ce484222325ULL;
++    mix(hash, graph.size());
++    for (std::size_t i = 0; i < graph.size(); ++i) {
++        const auto successors = graph.successors(i);
++        mix(hash, successors.size());
++        for (const auto child : successors) {
++            mix(hash, child);
++        }
++    }
++    return hash;
++}
++
++struct Timing {
++    Tick prep = 0, run = 0, verify = 0;
++};
++
++template<class Reset, class Verify>
++void experiment(const Case& c, const TaskGraph& graph, Tick construction, std::uint64_t input_hash,
++                std::uint64_t checksum, const std::vector<std::uint64_t>& supplied,
++                std::size_t gate_root, std::size_t gate_end, Reset reset, Verify verify) {
++    auto metadata = output(c.output / "identity.csv");
++    metadata << "tasks,edges,graph_hash,input_hash,output_hash,construction_ns,gate_root,gate_end,compiler,build_type\n"
++             << graph.size() << ',' << graph.edge_count() << ',' << graph_digest(graph) << ',' << input_hash << ','
++             << checksum << ',' << construction << ',' << gate_root << ',' << gate_end << ','
++             << AETHER_COMPILER << ',' << AETHER_BUILD_TYPE << '\n';
++    auto graph_data = output(c.output / "graph.csv");
++    graph_data << "task,supplied_cost,successors\n";
++    for (std::size_t task = 0; task < graph.size(); ++task) {
++        graph_data << task << ',' << supplied[task] << ',';
++        for (const auto child : graph.successors(task)) {
++            graph_data << child << ' ';
++        }
++        graph_data << '\n';
++    }
++    metadata.flush();
++    graph_data.flush();
++
++    auto placement = output(c.output / "placements.csv");
++    placement << "pool,worker,requested_cpu,status,observed_cpu,startup_ns\n";
++    const auto create = [&](SchedulingPolicy policy, Tick& startup) {
++        const auto before_pool = Clock::now();
++        auto pool = std::make_unique<Executor>(ExecutorOptions{c.cpus.size(), policy, PlacementMode::explicit_cpus, c.cpus});
++        startup = elapsed(before_pool);
++        for (std::size_t i = 0; i < c.cpus.size(); ++i) {
++            const auto& worker = pool->worker_placement()[i];
++            if (worker.requested_cpu != c.cpus[i] || worker.startup_cpu != c.cpus[i] || worker.status != "pinned") {
++                throw std::runtime_error("explicit requested worker placement was not observed");
++            }
++            placement << policy_name(policy) << ',' << i << ',' << c.cpus[i] << ',' << worker.status << ','
++                      << *worker.startup_cpu << ',' << startup << '\n';
++        }
++        placement.flush();
++        return pool;
++    };
++    Tick fifo_startup = 0;
++    auto fifo = create(SchedulingPolicy::fifo, fifo_startup);
++    if (c.mode == "calibrate") {
++        reset();
++        fifo->run(graph);
++        verify();
++        auto raw = output(c.output / "calibration.csv");
++        raw << "repetition,task,duration_ns,worker,start_cpu,end_cpu\n";
++        std::vector<std::vector<Tick>> durations(graph.size());
++        const auto start = Clock::now();
++        for (std::size_t trial = 0; trial < c.blocks; ++trial) {
++            reset();
++            RunTrace trace;
++            fifo->run(graph, trace);
++            verify();
++            for (std::size_t i = 0; i < graph.size(); ++i) {
++                const auto& row = trace.tasks[i];
++                const auto duration = row.end_ns - row.start_ns;
++                durations[i].push_back(duration);
++                raw << trial << ',' << i << ',' << duration << ',' << row.executing_worker << ','
++                    << row.start_cpu << ',' << row.end_cpu << '\n';
++            }
++        }
++        const auto calibration_wall = elapsed(start);
++        auto frozen = output(c.output / "costs.txt");
++        for (auto& task : durations) {
++            std::sort(task.begin(), task.end());
++            frozen << std::max<Tick>(100, task[task.size() / 2]) << '\n';
++        }
++        output(c.output / "calibration-wall-ns.txt") << calibration_wall << '\n';
++        return;
++    }
++
++    std::ifstream input(c.costs);
++    std::vector<std::uint64_t> measured;
++    for (std::string line; std::getline(input, line);) {
++        measured.push_back(number(line, "calibrated cost", 1, UINT64_MAX));
++    }
++    if (measured.size() != graph.size()) {
++        throw std::invalid_argument("the frozen calibration must cover every task");
++    }
++    auto perturbed = supplied;
++    auto misleading = supplied;
++    const auto maximum = *std::max_element(supplied.begin(), supplied.end());
++    for (std::size_t i = 0; i < supplied.size(); ++i) {
++        perturbed[i] = i % 2 == 0 ? std::max<std::uint64_t>(1, supplied[i] / 4) : supplied[i] * 4;
++        misleading[i] = i < gate_root && gate_root != no_trace_index
++            ? maximum * 256
++            : 1 + maximum / supplied[i];
++    }
++    const std::array<std::string_view, 6> labels{"fifo", "unit", "supplied", "measured", "perturbed", "misleading"};
++    const std::array<std::span<const std::uint64_t>, 6> costs{{{}, {}, supplied, measured, perturbed, misleading}};
++    Tick priority_startup = 0;
++    auto priority = create(SchedulingPolicy::critical_path, priority_startup);
++
++    const auto run = [&](std::size_t mode, RunTrace* trace) {
++        reset();
++        const auto begin = Clock::now();
++        std::optional<PreparedPriorities> ranks;
++        Tick preparation = 0;
++        if (mode != 0) {
++            ranks.emplace(graph.prepare_priorities(costs[mode]));
++            preparation = elapsed(begin);
++        }
++        const auto run_start = Clock::now();
++        if (ranks) {
++            if (trace) {
++                priority->run(graph, *ranks, *trace);
++            } else {
++                priority->run(graph, *ranks);
++            }
++        } else if (trace) {
++            fifo->run(graph, *trace);
++        } else {
++            fifo->run(graph);
++        }
++        const auto execution = elapsed(run_start);
++        const auto verify_start = Clock::now();
++        verify();
++        return Timing{preparation, execution, elapsed(verify_start)};
++    };
++
++    const bool diagnostic = c.mode == "diagnostic";
++    const auto modes = diagnostic ? 3U : labels.size();
++    auto samples = output(c.output / "samples.csv");
++    samples << "block,slot,policy,trace,graph_hash,input_hash,output_hash,construction_ns,pool_ns,"
++               "prep_ns,elapsed_ns,verify_ns,first_ns\n";
++    const auto signature = graph_digest(graph);
++    std::optional<std::ofstream> traces;
++    if (diagnostic) {
++        traces.emplace(output(c.output / "trace.csv"));
++        *traces << "block,policy,task,cost,rank,admission,dispatch,ready_set,worker,start_cpu,end_cpu,"
++                   "ready_ns,claim_ns,start_ns,end_ns,decision_ns\n";
++    }
++    for (std::size_t mode = 0; mode < modes; ++mode) {
++        run(mode, nullptr);
++    }
++    for (std::size_t block = 0; block < c.blocks; ++block) {
++        const bool reverse = (block / modes) % 2 != 0;
++        for (std::size_t slot = 0; slot < modes; ++slot) {
++            const auto mode = (block % modes + (reverse ? modes - slot : slot)) % modes;
++            for (std::size_t pass = 0; pass < (diagnostic ? 2U : 1U); ++pass) {
++                const bool tracing = diagnostic && (block + pass) % 2 == 1;
++                RunTrace trace;
++                const auto ticks = run(mode, tracing ? &trace : nullptr);
++                if (ticks.run <= 0) {
++                    throw std::runtime_error("execution duration is zero");
++                }
++                samples << block + 1 << ',' << slot + 1 << ',' << labels[mode] << ',' << tracing << ','
++                        << signature << ',' << input_hash << ',' << checksum << ',' << construction << ','
++                        << (mode == 0 ? fifo_startup : priority_startup) << ',' << ticks.prep << ',' << ticks.run
++                        << ',' << ticks.verify << ',' << ticks.prep + ticks.run << '\n';
++                samples.flush();
++                if (tracing) {
++                    for (std::size_t i = 0; i < trace.tasks.size(); ++i) {
++                        const auto& row = trace.tasks[i];
++                        const auto cost = mode == 0 ? 0 : costs[mode].empty() ? 1 : costs[mode][i];
++                        *traces << block + 1 << ',' << labels[mode] << ',' << i << ',' << cost << ','
++                                << row.priority_rank << ',' << row.ready_order << ',' << row.dispatch_order << ','
++                                << row.ready_queue_size << ',' << row.executing_worker << ',' << row.start_cpu
++                                << ',' << row.end_cpu << ',' << row.ready_ns << ',' << row.claim_ns << ','
++                                << row.start_ns << ',' << row.end_ns << ',' << row.decision_ns << '\n';
++                    }
++                }
++            }
++        }
++    }
++}
++
++void evaluate(const Case& c) {
++    fs::create_directories(c.output);
++    if (c.shape == "image") {
++        example::ImagePipeline image(c.count, c.width, c.seed);
++        auto begin = Clock::now();
++        const auto graph = image.graph();
++        const auto build_ns = elapsed(begin);
++        std::vector<std::uint64_t> costs(graph.size(), 1);
++        for (std::size_t band = 0; band < image.bands(); ++band) {
++            const auto pixels = std::min(c.width, c.count - band * c.width) * c.count;
++            costs[band] = pixels;
++            costs[image.bands() + 2 * band] = pixels * 9;
++            costs[image.bands() + 2 * band + 1] = pixels;
++        }
++        costs.back() = image.bands();
++        auto seed = c.seed;
++        std::uint64_t input = 0xcbf29ce484222325ULL;
++        for (std::size_t i = 0; i < c.count * c.count; ++i) {
++            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
++            mix(input, seed >> 48);
++        }
++        experiment(c, graph, build_ns, input, image.checksum(), costs, no_trace_index, no_trace_index,
++                   [&] { image.reset(); }, [&] {
++                       if (!image.verified()) {
++                           throw std::runtime_error("image pixels or aggregate differ from sequential reference");
++                       }
++                   });
++        return;
++    }
++
++    Synthetic work(c);
++    const auto before = Clock::now();
++    const auto graph = work.graph();
++    const auto build_ns = elapsed(before);
++    std::vector<std::uint64_t> costs;
++    for (const auto& task : work.tasks) {
++        costs.push_back(task.loads);
++    }
++    experiment(c, graph, build_ns, work.inputs, digest(work.reference), costs, work.gate_root, work.gate_end,
++               [&] { std::transform(work.reference.begin(), work.reference.end(), work.values.begin(),
++                                    [](std::uint64_t value) { return ~value; }); },
++               [&] {
++                   if (work.values != work.reference) {
++                       throw std::runtime_error("task outputs differ from sequential reference");
++                   }
++               });
++}
++
++}
